@@ -1,0 +1,184 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.9', '3.14']
+    env:
+      CUTOVER_COMPARATOR: ${{ github.workspace }}/upstream/comparator/comparator.py
+      CUTOVER_PROMOTER: ${{ github.workspace }}/upstream/promoter/promoter.py
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Check out the released Comparator
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-cutover-regression-comparator
+          ref: a2b05c7a6cbb47d889d483c77a65d4cdd15147f3 # v1.0.0
+          path: upstream/comparator
+          persist-credentials: false
+      - name: Check out the released Baseline Promoter
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-cutover-baseline-promoter
+          ref: c2f5e7c188fbc65d6959a31ec522611537a6b3ef # v1.0.0
+          path: upstream/promoter
+          persist-credentials: false
+      - name: Run unit tests
+        if: matrix.python-version == '3.9'
+        run: python -m unittest discover -s tests -v
+      - name: Run unit tests with coverage
+        if: matrix.python-version == '3.14'
+        run: |
+          python -m pip install 'coverage==7.15.4'
+          python -m coverage run -m unittest discover -s tests -v
+          python -m coverage combine
+          python -m coverage json -o coverage.json
+          {
+            echo '### Cutover upgrade gate line and branch coverage'
+            echo '~~~text'
+            python -m coverage report -m
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        if: matrix.python-version == '3.14'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: coverage
+          path: coverage.json
+          if-no-files-found: error
+      - name: Enforce 95% coverage minimum
+        if: matrix.python-version == '3.14'
+        run: |
+          percent=$(jq -er '.totals.percent_covered | numbers' coverage.json)
+          if ! jq -en --argjson percent "$percent" '$percent >= 95' >/dev/null; then
+            echo "::error::Coverage is $percent%, below the 95% minimum."
+            exit 1
+          fi
+          echo "Coverage is $percent%, meeting the 95% minimum."
+
+  publish-coverage:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: coverage-badge
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: coverage
+      - name: Update badge data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo 'Skipping badge publication for a superseded commit.'
+            exit 0
+          fi
+
+          badge=$(jq -ce '
+            .totals
+            | select(.percent_covered | type == "number" and . >= 0 and . <= 100)
+            | {schemaVersion: 1, label: "coverage",
+               message: (.percent_covered_display + "%"),
+               color: (if .percent_covered >= 90 then "brightgreen"
+                       elif .percent_covered >= 75 then "yellowgreen"
+                       else "orange" end)}
+          ' coverage.json)
+          file_sha=$(gh api "repos/$GITHUB_REPOSITORY/contents?ref=coverage-badge" --jq '.[] | select(.name == "coverage-badge.json") | .sha')
+          jq -nc --arg badge "$badge" --arg sha "$file_sha" '
+            {branch: "coverage-badge", message: "Update coverage badge", content: (($badge + "\n") | @base64)}
+            + (if $sha == "" then {} else {sha: $sha} end)
+          ' | gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/coverage-badge.json" --input -
+
+
+  upgrade-gate:
+    runs-on: ubuntu-24.04
+    needs: tests
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Check out the released Lab
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-cutover-lab
+          ref: 46ce0363ed0a913f8d15f3fe4fe438978a93ba77 # v1.0.0
+          path: upstream/lab
+          persist-credentials: false
+      - name: Check out the released Comparator
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-cutover-regression-comparator
+          ref: a2b05c7a6cbb47d889d483c77a65d4cdd15147f3 # v1.0.0
+          path: upstream/comparator
+          persist-credentials: false
+      - name: Check out the released Baseline Promoter
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-cutover-baseline-promoter
+          ref: c2f5e7c188fbc65d6959a31ec522611537a6b3ef # v1.0.0
+          path: upstream/promoter
+          persist-credentials: false
+      - name: Prepare the baseline and protected approval
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          python upstream/lab/lab.py --tools-dir "$RUNNER_TEMP/lab-tools" --output "$RUNNER_TEMP/baseline"
+          git show "${BASE_SHA}:examples/approval.json" > "$RUNNER_TEMP/approval.json"
+      - name: Verify the formatting and approved-label cases
+        shell: bash
+        run: |
+          common=(--baseline "$RUNNER_TEMP/baseline" --comparator upstream/comparator/comparator.py
+                  --promoter upstream/promoter/promoter.py --approval "$RUNNER_TEMP/approval.json")
+          for case in formatting approved-label; do
+            candidate="$RUNNER_TEMP/$case"
+            review="$RUNNER_TEMP/$case-review"
+            python examples/make_candidate.py --baseline "$RUNNER_TEMP/baseline" --output "$candidate" --case "$case"
+            python upgrade_gate.py "${common[@]}" --candidate "$candidate" --output "$review"
+            jq -e '.status == "pass"' "$review/verdict.json"
+          done
+          jq -e '.comparison.differences == [] and .promotion == null' "$RUNNER_TEMP/formatting-review/verdict.json"
+          jq -e '.promotion.status == "promoted"' "$RUNNER_TEMP/approved-label-review/verdict.json"
+          test -f "$RUNNER_TEMP/approved-label-review/promotion/receipt.md"
+      - name: Enforce the candidate upgrade gate
+        shell: bash
+        run: |
+          case=$(jq -er '.case' examples/candidate-case.json)
+          python examples/make_candidate.py --baseline "$RUNNER_TEMP/baseline" --output "$RUNNER_TEMP/candidate" --case "$case"
+          result=0
+          python upgrade_gate.py --baseline "$RUNNER_TEMP/baseline" --candidate "$RUNNER_TEMP/candidate" \
+            --comparator upstream/comparator/comparator.py --promoter upstream/promoter/promoter.py \
+            --approval "$RUNNER_TEMP/approval.json" --output "$RUNNER_TEMP/upgrade-review" || result=$?
+          if [[ -f "$RUNNER_TEMP/upgrade-review/review.md" ]]; then
+            cat "$RUNNER_TEMP/upgrade-review/review.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$result"
+      - name: Upload upgrade reviews
+        if: success() || failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: upgrade-reviews
+          path: |
+            ${{ runner.temp }}/formatting-review/
+            ${{ runner.temp }}/approved-label-review/
+            ${{ runner.temp }}/upgrade-review/
+          if-no-files-found: error

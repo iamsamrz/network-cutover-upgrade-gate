@@ -1,0 +1,12 @@
+{
+  "reviewer": "Fictional upgrade reviewer",
+  "baseline_sha256": "dcf561ce3eaa9f428571f914aa668e6be6efc47abd4bf22762c7ddbb16feb5e3",
+  "differences": [
+    {
+      "file": "summary.json",
+      "kind": "added_value",
+      "path": "/report_title",
+      "after": "Two-site upgrade review"
+    }
+  ]
+}
